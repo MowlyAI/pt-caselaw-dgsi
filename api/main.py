@@ -31,6 +31,7 @@ from fastapi import Body, FastAPI, HTTPException, Path as FastAPIPath, Query, Re
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator
 
+from api.eu import add_eu_address, in_eu
 from api.judges import judge_key, query_tokens
 from api.legal_areas import CANONICAL_AREAS, resolve_legal_areas
 
@@ -41,6 +42,9 @@ load_dotenv(_ENV_FILE)
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+# Of the requests under /eu (api/eu.py).
+OPENROUTER_EU_API_KEY = os.getenv("OPENROUTER_EU_API_KEY")
+OPENROUTER_EU_BASE = "https://eu.openrouter.ai/api/v1"
 # Must match the model that produced the stored vectors (verified 2026-10).
 EMBEDDING_MODEL = "google/gemini-embedding-001"
 EMBEDDING_DIM = int(os.getenv("EMBEDDING_DIMENSION", "1024"))
@@ -51,6 +55,8 @@ LLM_MODEL = "google/gemini-3.1-flash-lite"
 # has a single provider there, so the fallback lives here (issue #8: Voyage
 # returned 429 for every request from 2026-10-10).
 RERANK_MODELS: tuple[str, ...] = ("voyageai/rerank-2.5", "cohere/rerank-v3.5")
+# Under /eu: OpenRouter doesn't run Voyage's in Europe.
+EU_RERANK_MODELS: tuple[str, ...] = ("cohere/rerank-v3.5",)
 RERANK_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 RERANK_MAX_ATTEMPTS = 3  # per model
 RERANK_BACKOFF_BASE_SECONDS = 0.5  # 0.5s, 1s between attempts
@@ -1052,12 +1058,22 @@ def _judge_clause(
     )
 
 
+def _openrouter() -> tuple[str, Optional[str]]:
+    """Address and key of the AI models for the request being answered. Under /eu only the
+    European ones: without their key, nobody is asked."""
+    if in_eu():
+        return OPENROUTER_EU_BASE, OPENROUTER_EU_API_KEY
+    return OPENROUTER_BASE, OPENROUTER_API_KEY
+
+
 async def embed_query(text: str) -> list[float]:
     return (await embed_texts([text]))[0]
 
 
 async def embed_texts(texts: list[str]) -> list[list[float]]:
     """Embed several texts in one request (results in input order)."""
+    if in_eu():
+        raise RuntimeError(f"{EMBEDDING_MODEL} does not run in Europe")
     payload = {"model": EMBEDDING_MODEL, "input": texts, "dimensions": EMBEDDING_DIM}
     logger.debug("embed_texts: model=%s dim=%s n=%d", EMBEDDING_MODEL, EMBEDDING_DIM, len(texts))
     resp = None
@@ -1150,12 +1166,13 @@ async def _llm_canonicalize_legislation_query(raw: str) -> Optional[str]:
 
     Returns the canonical citation (e.g. "CT art. 2") or None on failure.
     """
-    if not http_client or not OPENROUTER_API_KEY:
+    base, key = _openrouter()
+    if not http_client or not key:
         return None
     prompt = _LEGISLATION_NORMALIZE_PROMPT.format(raw=raw)
     try:
         resp = await http_client.post(
-            f"{OPENROUTER_BASE}/chat/completions",
+            f"{base}/chat/completions",
             json={
                 "model": LLM_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
@@ -1163,7 +1180,7 @@ async def _llm_canonicalize_legislation_query(raw: str) -> Optional[str]:
                 "max_tokens": 60,
             },
             headers={
-                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
                 "HTTP-Referer": "https://github.com/pt-caselaw-dgsi",
                 "X-Title": "pt-caselaw-dgsi",
@@ -1218,7 +1235,8 @@ async def _llm_rerank_legislation(query: str, candidates: list[dict]) -> list[di
 
     Returns a list of {{"idx": int, "reason": str}} objects.
     """
-    if not http_client or not OPENROUTER_API_KEY or not candidates:
+    base, key = _openrouter()
+    if not http_client or not key or not candidates:
         return []
     formatted = "\n".join(
         f"  {i}. {c['citation_text']} (similarity: {c['sim']:.3f}, doc_count: {c.get('doc_count', 0)})"
@@ -1227,7 +1245,7 @@ async def _llm_rerank_legislation(query: str, candidates: list[dict]) -> list[di
     prompt = _RERANK_LEGISLATION_PROMPT.format(query=query, candidates=formatted)
     try:
         resp = await http_client.post(
-            f"{OPENROUTER_BASE}/chat/completions",
+            f"{base}/chat/completions",
             json={
                 "model": LLM_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
@@ -1235,7 +1253,7 @@ async def _llm_rerank_legislation(query: str, candidates: list[dict]) -> list[di
                 "max_tokens": 300,
             },
             headers={
-                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
                 "HTTP-Referer": "https://github.com/pt-caselaw-dgsi",
                 "X-Title": "pt-caselaw-dgsi",
@@ -1265,7 +1283,8 @@ async def _llm_rerank_legislation(query: str, candidates: list[dict]) -> list[di
 
 async def _resolve_legislation_intent(query: str) -> list[dict[str, str]]:
     """Resolve a natural-language legal issue to likely Portuguese provisions."""
-    if not http_client or not OPENROUTER_API_KEY:
+    base, key = _openrouter()
+    if not http_client or not key:
         return []
     schema = {
         "name": "portuguese_legislation_references",
@@ -1300,9 +1319,9 @@ async def _resolve_legislation_intent(query: str) -> list[dict[str, str]]:
     )
     try:
         response = await http_client.post(
-            f"{OPENROUTER_BASE}/chat/completions",
+            f"{base}/chat/completions",
             headers={
-                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
                 "HTTP-Referer": "https://github.com/pt-caselaw-dgsi",
                 "X-Title": "pt-caselaw-dgsi",
@@ -1468,21 +1487,22 @@ async def _expand_query(
     semantic: Optional[str], keywords: Optional[str]
 ) -> tuple[list[str], list[str]]:
     """Return (semantic rephrasings, alternative keyword queries); ([], []) on failure."""
-    if not QUERY_EXPANSION or not http_client or not OPENROUTER_API_KEY:
+    base, key = _openrouter()
+    if not QUERY_EXPANSION or not http_client or not key:
         return [], []
     prompt = _QUERY_EXPANSION_PROMPT.format(
         semantic=semantic or "(não indicada)", keywords=keywords or "(não indicados)"
     )
     try:
         resp = await http_client.post(
-            f"{OPENROUTER_BASE}/chat/completions",
+            f"{base}/chat/completions",
             json={
                 "model": QUERY_EXPANSION_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.2,
                 "response_format": {"type": "json_schema", "json_schema": _QUERY_EXPANSION_SCHEMA},
             },
-            headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}"},
+            headers={"Authorization": f"Bearer {key}"},
             timeout=QUERY_EXPANSION_TIMEOUT,
         )
         resp.raise_for_status()
@@ -1656,6 +1676,7 @@ def _rerank_document_text(doc: dict[str, Any]) -> str:
 
 
 _rerank_cooldown_until: dict[str, float] = {}
+_eu_rerank_cooldown_until: dict[str, float] = {}
 
 
 def _retry_after_seconds(response: httpx.Response) -> Optional[float]:
@@ -1669,14 +1690,21 @@ def _retry_after_seconds(response: httpx.Response) -> Optional[float]:
 async def _post_rerank(
     query: str, documents: list[str]
 ) -> Optional[tuple[str, list[dict[str, Any]]]]:
-    """Rerank with the first model in ``RERANK_MODELS`` that answers.
+    """Rerank with the first model in ``RERANK_MODELS`` that answers (under /eu,
+    ``EU_RERANK_MODELS``).
 
     Retries 429/5xx and network errors with exponential backoff, then moves
     to the next model. Returns ``(model, results)`` or ``None`` when every
     model failed or is cooling down after a 429.
     """
-    for model in RERANK_MODELS:
-        if _rerank_cooldown_until.get(model, 0.0) > time.monotonic():
+    base, key = _openrouter()
+    models, cooldown_until = (
+        (EU_RERANK_MODELS, _eu_rerank_cooldown_until)
+        if in_eu()
+        else (RERANK_MODELS, _rerank_cooldown_until)
+    )
+    for model in models:
+        if cooldown_until.get(model, 0.0) > time.monotonic():
             logger.info("rerank: %s cooling down after 429; skipping", model)
             continue
         response: Optional[httpx.Response] = None
@@ -1688,9 +1716,9 @@ async def _post_rerank(
             )
             try:
                 response = await http_client.post(
-                    f"{OPENROUTER_BASE}/rerank",
+                    f"{base}/rerank",
                     headers={
-                        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                        "Authorization": f"Bearer {key}",
                         "Content-Type": "application/json",
                         "HTTP-Referer": "https://github.com/pt-caselaw-dgsi",
                         "X-Title": "pt-caselaw-dgsi",
@@ -1725,7 +1753,7 @@ async def _post_rerank(
             except ValueError:
                 results = None
             if isinstance(results, list):
-                if model != RERANK_MODELS[0]:
+                if model != models[0]:
                     logger.info("rerank: served by fallback model %s", model)
                 return model, results
             logger.warning("rerank: %s returned no results list", model)
@@ -1735,7 +1763,7 @@ async def _post_rerank(
                 max(_retry_after_seconds(response) or 0.0, RERANK_COOLDOWN_SECONDS),
                 RERANK_MAX_COOLDOWN_SECONDS,
             )
-            _rerank_cooldown_until[model] = time.monotonic() + cooldown
+            cooldown_until[model] = time.monotonic() + cooldown
             logger.warning(
                 "rerank: %s rate limited (429); skipping it for %.0fs", model, cooldown
             )
@@ -1771,7 +1799,7 @@ async def _rerank_candidates(
     if (
         effective_weight <= 0
         or not RERANK_MODELS
-        or not OPENROUTER_API_KEY
+        or not _openrouter()[1]
         or not http_client
         or len(merged) < 2
     ):
@@ -1968,6 +1996,22 @@ def _vector_field_texts(req: SearchRequest, vec_fields: list[str]) -> dict[str, 
     return out
 
 
+def _by_words_alone(req: SearchRequest) -> SearchRequest:
+    """The same search without the vectors, whose model doesn't run in Europe: the words
+    find the decisions and the reranker orders them. Used under /eu."""
+    own = req.q_semantic_fields.model_dump().values() if req.q_semantic_fields else ()
+    question = req.q_semantic or next((text for text in own if text), None)
+    return req.model_copy(update={
+        "q_semantic": question,
+        "q_semantic_fields": None,
+        "q_keywords": req.q_keywords or ([question] if question else None),
+        "weights": SearchWeights(
+            embedding=0, embedding_context=0, embedding_ratio=0,
+            fts=req.weights.fts or max(req.weights.model_dump().values()),
+        ),
+    })
+
+
 def _build_results(
     merged: list[tuple[str, float]],
     docs: dict[str, dict],
@@ -2046,6 +2090,8 @@ async def search_hybrid(
 ):
     """Hybrid search across all 3 vector columns plus full-text search,
     fused with weighted Reciprocal Rank Fusion. See the OpenAPI description."""
+    if in_eu():
+        req = _by_words_alone(req)
     vec_fields = _enabled_vector_fields(req.weights)
     use_fts = req.weights.fts > 0
     if not vec_fields and not use_fts:
@@ -3303,6 +3349,29 @@ async def search_legislation(
     )
 
 
+async def _similar_legislation(q: str, top_k: int) -> list[asyncpg.Record]:
+    # 1. Embed the query
+    try:
+        emb = await embed_query(q)
+    except Exception as exc:
+        raise HTTPException(502, f"Embedding API error: {exc}") from exc
+
+    emb_str = "[" + ",".join(str(v) for v in emb) + "]"
+
+    # 2. Vector search legislation_embeddings
+    async with db_pool.acquire() as conn:
+        return await conn.fetch(
+            """
+            SELECT law, article, citation_text, doc_count,
+                   (1 - (embedding <=> $1::halfvec))::real AS sim
+            FROM legislation_embeddings
+            ORDER BY embedding <=> $1::halfvec
+            LIMIT $2
+            """,
+            emb_str, top_k,
+        )
+
+
 @app.post(
     "/search/legislation/semantic",
     response_model=LegislationSemanticSearchResponse,
@@ -3342,28 +3411,11 @@ async def search_legislation_semantic(
     if not req.q or not req.q.strip():
         raise HTTPException(400, "Query parameter 'q' is required.")
 
-    # 1. Embed the query
-    try:
-        emb = await embed_query(req.q.strip())
-    except Exception as exc:
-        raise HTTPException(502, f"Embedding API error: {exc}") from exc
+    # 1-2. Legislation cited in similar words. The model of its vectors doesn't run in
+    # Europe: under /eu the provisions come from step 3 alone.
+    leg_rows = [] if in_eu() else await _similar_legislation(req.q.strip(), req.top_k)
 
-    emb_str = "[" + ",".join(str(v) for v in emb) + "]"
-
-    # 2. Vector search legislation_embeddings
-    async with db_pool.acquire() as conn:
-        leg_rows = await conn.fetch(
-            """
-            SELECT law, article, citation_text, doc_count,
-                   (1 - (embedding <=> $1::halfvec))::real AS sim
-            FROM legislation_embeddings
-            ORDER BY embedding <=> $1::halfvec
-            LIMIT $2
-            """,
-            emb_str, req.top_k,
-        )
-
-    if not leg_rows:
+    if not leg_rows and not in_eu():
         return LegislationSemanticSearchResponse(
             count=0, offset=req.offset, query=req.q,
             candidates=[], results=[],
@@ -3454,3 +3506,6 @@ async def search_legislation_semantic(
         candidates=candidate_models,
         results=results,
     )
+
+
+add_eu_address(app)
